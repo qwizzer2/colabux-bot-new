@@ -1,4 +1,5 @@
 import os
+import re
 import asyncio
 import sqlite3
 import logging
@@ -76,6 +77,9 @@ def init_db():
             admin_bonus_given INTEGER DEFAULT 0,
             username TEXT,
             last_ad_reward TEXT DEFAULT NULL,
+            ad_earned REAL DEFAULT 0,
+            bank_amount REAL DEFAULT 0,
+            bank_until TEXT DEFAULT NULL,
             streak_day INTEGER DEFAULT 0,
             last_streak_date TEXT DEFAULT NULL,
             advent_23 INTEGER DEFAULT 0,
@@ -98,6 +102,9 @@ def init_db():
         "admin_bonus_given": "INTEGER DEFAULT 0",
         "username": "TEXT",
         "last_ad_reward": "TEXT DEFAULT NULL",
+        "ad_earned": "REAL DEFAULT 0",
+        "bank_amount": "REAL DEFAULT 0",
+        "bank_until": "TEXT DEFAULT NULL",
         "streak_day": "INTEGER DEFAULT 0",
         "last_streak_date": "TEXT DEFAULT NULL",
         "advent_23": "INTEGER DEFAULT 0",
@@ -133,6 +140,7 @@ def init_db():
             profile_id INTEGER,
             amount REAL DEFAULT 0,
             order_code TEXT,
+            method TEXT DEFAULT '',
             timestamp TEXT
         )
     """)
@@ -143,6 +151,8 @@ def init_db():
         cur.execute("ALTER TABLE topup_requests ADD COLUMN amount REAL DEFAULT 0")
     if "order_code" not in topup_cols:
         cur.execute("ALTER TABLE topup_requests ADD COLUMN order_code TEXT")
+    if "method" not in topup_cols:
+        cur.execute("ALTER TABLE topup_requests ADD COLUMN method TEXT DEFAULT ''")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS withdrawals (
@@ -393,6 +403,12 @@ def apply_admin_bonus(user_id, username):
             conn.commit()
         conn.close()
 
+def parse_comment(text: str) -> str:
+    text = text.strip()
+    if text.lower().startswith("комментарий:"):
+        return text.split(":", 1)[1].strip()
+    return text
+
 # ================= СОСТОЯНИЯ =================
 class RegStates(StatesGroup):
     waiting_nickname = State()
@@ -415,6 +431,9 @@ class TransferStates(StatesGroup):
 
 class RefStates(StatesGroup):
     waiting_ref_code = State()
+
+class BankStates(StatesGroup):
+    waiting_amount = State()
 
 class RestoreStates(StatesGroup):
     waiting_file = State()
@@ -441,8 +460,9 @@ def main_menu_kb():
     kb.button(text="10. ✏️ Изменить ник")
     kb.button(text="11. 🔥 Стрик")
     kb.button(text="12. 🎄 Адвент-календарь")
+    kb.button(text="13. 🏦 Банк")
     kb.button(text="🔙 Назад")
-    kb.adjust(2, 2, 2, 2, 2, 2, 1)
+    kb.adjust(2, 2, 2, 2, 2, 2, 2, 1)
     return kb.as_markup(resize_keyboard=True)
 
 def back_inline_kb():
@@ -465,10 +485,21 @@ def topup_inline_kb():
     kb.adjust(1)
     return kb.as_markup()
 
+def topup_method_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⭐ Звёзды (1 звезда = 1.4₽)", callback_data="tmethod_stars")
+    kb.button(text="💠 Робуксы (1 робукс = 0.5₽)", callback_data="tmethod_robux")
+    kb.button(text="💳 Рубли (1 рубль = 1₽)", callback_data="tmethod_rub")
+    kb.button(text="🪙 Криптовалюта (временно недоступна)", callback_data="tmethod_crypto")
+    kb.button(text="🔙 Назад", callback_data="back_to_menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
 def withdraw_method_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="Роблокс плюс ( моментально, 16+ )", callback_data="wmethod_robloxplus")
     kb.button(text="Код пополнения", callback_data="wmethod_code9")
+    kb.button(text="Донат пак ( временно не доступно )", callback_data="wmethod_donat")
     kb.button(text="🔙 Назад", callback_data="back_to_menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -502,6 +533,14 @@ def advent_inline_kb():
         kb.button(text=f"🎁 {day}", callback_data=f"advent_{day}")
     kb.button(text="🔙 Назад", callback_data="back_to_menu")
     kb.adjust(3, 3, 3, 1)
+    return kb.as_markup()
+
+def bank_inline_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="💰 Сделать вклад", callback_data="bank_deposit")
+    kb.button(text="📈 Забрать вклад", callback_data="bank_claim")
+    kb.button(text="🔙 Назад", callback_data="back_to_menu")
+    kb.adjust(1)
     return kb.as_markup()
 
 # ================= ПРОВЕРКА ПОДПИСКИ =================
@@ -665,13 +704,18 @@ async def profile_handler(message: Message):
             sign = "+" if amount > 0 else ""
             hist_text += f"• [{ts}] {op_type}: {sign}{amount:g} ColaBux ({details})\n"
 
+    bank_info = ""
+    if (user["bank_amount"] or 0) > 0:
+        bank_info = f"\n🏦 Вклад в банке: <b>{user['bank_amount']:g} ColaBux</b> (до {user['bank_until']})"
+
     text = (
         f"👤 <b>Мой профиль</b>\n\n"
         f"Ник: <b>{user['nickname']}</b>\n"
         f"🆔 ID профиля: <b>{user['profile_id']}</b>\n"
         f"💰 Баланс: <b>{user['balance']:g} ColaBux</b>\n"
         f"👥 Рефералы: <b>{ref_count}</b>\n"
-        f"💎 Доступно к выводу: <b>{total_avail:.2f}</b> робуксов\n\n"
+        f"💎 Доступно к выводу: <b>{total_avail:.2f}</b> робуксов"
+        f"{bank_info}\n\n"
         f"📜 <b>История операций:</b>\n{hist_text}"
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb())
@@ -692,13 +736,42 @@ async def cb_do_topup(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Сначала зарегистрируйтесь!", show_alert=True)
         return
 
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.message.answer(
+        "Выберите способ пополнения:\n"
+        "⭐ 1 звезда = 1.4₽\n"
+        "💠 1 робукс = 0.5₽\n"
+        "💳 1 рубль = 1₽\n"
+        "🪙 Криптовалюта — временно недоступна",
+        reply_markup=topup_method_kb()
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("tmethod_"))
+async def cb_topup_method(callback: CallbackQuery, state: FSMContext):
+    method_code = callback.data.split("_", 1)[1]
+    if method_code == "crypto":
+        await callback.answer("❌ Оплата криптовалютой временно недоступна.", show_alert=True)
+        return
+
+    method_map = {
+        "stars": ("⭐ Звёзды", 1.4),
+        "robux": ("💠 Робуксы", 0.5),
+        "rub": ("💳 Рубли", 1.0)
+    }
+    method_name, rate = method_map[method_code]
+    await state.update_data(topup_method_code=method_code, topup_method_name=method_name, topup_rate=rate)
     await state.set_state(TopupStates.waiting_amount)
     try:
         await callback.message.delete()
     except Exception:
         pass
     await callback.message.answer(
-        "Введите сумму, на которую вы хотите пополнить баланс:",
+        f"Выбран способ: <b>{method_name}</b>.\nВведите сумму пополнения в ColaBux (робуксах):",
+        parse_mode="HTML",
         reply_markup=back_inline_kb()
     )
     await callback.answer()
@@ -723,13 +796,27 @@ async def process_topup_amount(message: Message, state: FSMContext):
         await message.answer("Введите корректную сумму больше 0:", reply_markup=back_inline_kb())
         return
 
+    data = await state.get_data()
+    method_name = data.get("topup_method_name", "💳 Рубли")
+    method_code = data.get("topup_method_code", "rub")
+    rate = data.get("topup_rate", 1.0)
+
+    # Расчёт в выбранной валюте: 1 ColaBux = 1₽
+    if method_code == "stars":
+        pay_amount = round(amount / rate, 2)  # 1 звезда = 1.4₽
+        pay_str = f"{pay_amount:g} ⭐"
+    elif method_code == "robux":
+        pay_amount = round(amount / rate, 2)  # 1 робукс = 0.5₽
+        pay_str = f"{pay_amount:g} R$"
+    else:
+        pay_amount = round(amount * rate, 2)
+        pay_str = f"{pay_amount:g} ₽"
+
     now_msk = datetime.now(MSK)
     bonus_lines = []
-    # 23 ячейка: +15% к пополнению (только 23 декабря)
     if user["advent_23"] == 1 and now_msk.month == 12 and now_msk.day == 23:
         bonus_amt = round(amount * 0.15, 2)
         bonus_lines.append(f"🎄 Бонус по адвент-календарю (+15%): <b>+{bonus_amt:g} робуксов бонусом</b> (итого: {amount + bonus_amt:g})")
-    # 30 ячейка: при пополнении от 150 — Мишка (за 15 звёзд)
     mishka_line = ""
     if user["advent_30"] == 1 and amount >= 150:
         mishka_line = "\n🎁 Подарок по адвент-календарю: <b>Мишка (за 15 звёзд)</b> в подарок!"
@@ -740,8 +827,8 @@ async def process_topup_amount(message: Message, state: FSMContext):
     conn = db_connect()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO topup_requests (telegram_id, nickname, profile_id, amount, order_code, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-        (user["telegram_id"], user["nickname"], user["profile_id"], amount, order_code, now_str)
+        "INSERT INTO topup_requests (telegram_id, nickname, profile_id, amount, order_code, method, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (user["telegram_id"], user["nickname"], user["profile_id"], amount, order_code, method_name, now_str)
     )
     conn.commit()
     conn.close()
@@ -752,7 +839,9 @@ async def process_topup_amount(message: Message, state: FSMContext):
         extra_text += mishka_line
 
     await message.answer(
-        f"Ваша заявка на пополнение на сумму {amount:g} открыта. Ожидайте ответа от менеджера @colayo\n"
+        f"Ваша заявка на пополнение на сумму {amount:g} ColaBux открыта.\n"
+        f"Способ: <b>{method_name}</b> — к оплате: <b>{pay_str}</b>\n"
+        f"Ожидайте ответа от менеджера @colayo\n"
         f"Номер заявки (код из 7 цифр): <code>{order_code}</code>{extra_text}",
         parse_mode="HTML",
         reply_markup=main_menu_kb()
@@ -766,6 +855,7 @@ async def process_topup_amount(message: Message, state: FSMContext):
         f"🔔 <b>Новая заявка на пополнение</b>\n\n"
         f"👤 Пользователь: <b>{user['nickname']}</b> ({buyer_username})\n"
         f"🆔 ID профиля: <b>{user['profile_id']}</b> (tg_id: <code>{user['telegram_id']}</code>)\n"
+        f"💳 Способ: <b>{method_name}</b> (к оплате: <b>{pay_str}</b>)\n"
         f"💰 Сумма: <b>{amount:g} ColaBux</b>\n"
         f"🔢 Номер заказа: <code>{order_code}</code>\n"
         f"🕒 Время: {now_str}{admin_extra}"
@@ -777,6 +867,10 @@ async def process_topup_amount(message: Message, state: FSMContext):
 async def withdraw_handler(message: Message):
     save_admin_id_if_needed(message.from_user.id, message.from_user.username)
     await message.answer("Выберите способ вывода:", reply_markup=withdraw_method_kb())
+
+@dp.callback_query(F.data == "wmethod_donat")
+async def cb_withdraw_donat(callback: CallbackQuery):
+    await callback.answer("❌ Вывод через Донат пак временно недоступен.", show_alert=True)
 
 @dp.callback_query(F.data == "wmethod_robloxplus")
 async def cb_withdraw_robloxplus(callback: CallbackQuery, state: FSMContext):
@@ -864,7 +958,6 @@ async def process_withdraw_final(message_obj, user_id: int, tg_username, method:
 
     now_msk = datetime.now(MSK)
     bonus_text = ""
-    # 24 ячейка: +15% к выводу 16+ (только 24 декабря)
     if method == "Роблокс плюс ( моментально, 16+ )" and user["advent_24"] == 1 and now_msk.month == 12 and now_msk.day == 24:
         bonus_amt = round(amount * 0.15, 2)
         bonus_text = f"\n🎄 Бонус по адвент-календарю (+15%): <b>+{bonus_amt:g} робуксов</b> (итого к выводу: {amount + bonus_amt:g})"
@@ -964,10 +1057,66 @@ async def process_code(message: Message, state: FSMContext):
         except Exception as e:
             logging.warning(f"Ошибка показа рекламы MGRAM: {e}")
 
-# 5. ПЕРЕВОД РОБУКСОВ
+# 5. ПЕРЕВОД РОБУКСОВ (с поддержкой комментария и формата "id 8 10 ColaBux комментарий: привет")
+async def execute_transfer(message_obj, sender_id: int, sender_username, target_id: int, amount: float, comment: str, state: FSMContext):
+    sender = get_user(sender_id)
+    if not sender:
+        await state.clear()
+        return
+
+    if (sender["balance"] or 0) < amount:
+        await message_obj.answer(f"❌ Недостаточно средств! Ваш баланс: {sender['balance']:g} ColaBux.", reply_markup=back_inline_kb())
+        return
+
+    target_user = get_user_by_profile_id(target_id)
+    if not target_user:
+        await state.clear()
+        await message_obj.answer("Пользователь с таким ID не найден.", reply_markup=main_menu_kb())
+        return
+
+    comment_clean = parse_comment(comment)
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET balance = balance - ? WHERE telegram_id = ?", (amount, sender_id))
+    cur.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (amount, target_user["telegram_id"]))
+    conn.commit()
+    conn.close()
+
+    detail_out = f"Кому: ID {target_id}" + (f", Комментарий: {comment_clean}" if comment_clean else "")
+    detail_in = f"От: {sender['nickname']} (ID {sender['profile_id']})" + (f", Комментарий: {comment_clean}" if comment_clean else "")
+    add_history(sender_id, "Перевод (исходящий)", -amount, detail_out)
+    add_history(target_user["telegram_id"], "Перевод (входящий)", amount, detail_in)
+
+    try:
+        new_target_balance = (target_user["balance"] or 0) + amount
+        comment_str = f"\n💬 Комментарий: <i>{comment_clean}</i>" if comment_clean else ""
+        await bot.send_message(
+            target_user["telegram_id"],
+            f"🔔 <b>Входящий перевод ColaBux</b>\n\n"
+            f"Вам перевели <b>{amount:g} ColaBux</b> от <b>{sender['nickname']}</b> (ID: {sender['profile_id']}).{comment_str}\n"
+            f"Ваш новый баланс: <b>{new_target_balance:g} ColaBux</b>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось отправить уведомление получателю: {e}")
+
+    await state.clear()
+    await message_obj.answer(
+        f"✅ Перевод выполнен! Вы перевели {amount:g} ColaBux пользователю {target_user['nickname']} (ID {target_id})."
+        + (f"\n💬 Комментарий: <i>{comment_clean}</i>" if comment_clean else ""),
+        parse_mode="HTML",
+        reply_markup=main_menu_kb()
+    )
+    asyncio.create_task(github_upload_db())
+
 @dp.message(F.text == "5. 🔄 Перевод робуксов")
 async def transfer_handler(message: Message, state: FSMContext):
-    await message.answer("Введите ID профиля получателя (от 8 до 1000):", reply_markup=back_inline_kb())
+    await message.answer(
+        "Введите ID профиля получателя (от 8 до 1000):\n"
+        "<i>Можно сразу одной строкой: 8 10 ColaBux комментарий: привет</i>",
+        parse_mode="HTML",
+        reply_markup=back_inline_kb()
+    )
     await state.set_state(TransferStates.waiting_target_id)
 
 @dp.message(TransferStates.waiting_target_id)
@@ -976,8 +1125,33 @@ async def process_transfer_id(message: Message, state: FSMContext):
         await text_back_to_menu(message, state)
         return
 
+    raw = message.text.strip()
+    # Поддержка формата: "id 8 10 ColaBux комментарий: привет" или "8 10 комментарий"
+    m = re.match(
+        r"^(?:id\s+)?(\d+)\s+(\d+(?:[.,]\d+)?)\s*(?:cola\s*bux|colabux|робуксов|робукс)?\s*(.*)$",
+        raw,
+        re.IGNORECASE | re.DOTALL
+    )
+    if m:
+        target_id = int(m.group(1))
+        amount = float(m.group(2).replace(",", "."))
+        comment = m.group(3).strip()
+        if not (8 <= target_id <= 1000):
+            await message.answer("ID профиля должен быть от 8 до 1000:", reply_markup=back_inline_kb())
+            return
+        sender = get_user(message.from_user.id)
+        if sender and target_id == sender["profile_id"]:
+            await message.answer("Нельзя перевести ColaBux самому себе. Введите другой ID:", reply_markup=back_inline_kb())
+            return
+        target_user = get_user_by_profile_id(target_id)
+        if not target_user:
+            await message.answer("Пользователь с таким ID не найден. Введите другой ID:", reply_markup=back_inline_kb())
+            return
+        await execute_transfer(message, message.from_user.id, message.from_user.username, target_id, amount, comment, state)
+        return
+
     try:
-        target_id = int(message.text.strip())
+        target_id = int(raw)
         if not (8 <= target_id <= 1000):
             raise ValueError
     except ValueError:
@@ -997,7 +1171,10 @@ async def process_transfer_id(message: Message, state: FSMContext):
     await state.update_data(target_id=target_id, target_tg_id=target_user["telegram_id"])
     await state.set_state(TransferStates.waiting_amount)
     await message.answer(
-        f"Получатель: {target_user['nickname']} (ID: {target_id}).\nСколько ColaBux вы хотите перевести?",
+        f"Получатель: {target_user['nickname']} (ID: {target_id}).\n"
+        f"Введите сумму и при желании комментарий:\n"
+        f"<i>Пример: 10 ColaBux комментарий: привет</i>",
+        parse_mode="HTML",
         reply_markup=back_inline_kb()
     )
 
@@ -1007,52 +1184,28 @@ async def process_transfer_amount(message: Message, state: FSMContext):
         await text_back_to_menu(message, state)
         return
 
-    sender = get_user(message.from_user.id)
+    raw = message.text.strip()
+    m = re.match(
+        r"^(\d+(?:[.,]\d+)?)\s*(?:cola\s*bux|colabux|робуксов|робукс)?\s*(.*)$",
+        raw,
+        re.IGNORECASE | re.DOTALL
+    )
+    if not m:
+        await message.answer("Введите корректную сумму (например: 10 ColaBux комментарий: привет):", reply_markup=back_inline_kb())
+        return
+
     try:
-        amount = float(message.text.strip().replace(",", "."))
+        amount = float(m.group(1).replace(",", "."))
         if amount <= 0:
             raise ValueError
     except ValueError:
         await message.answer("Введите корректное число больше 0:", reply_markup=back_inline_kb())
         return
 
-    if (sender["balance"] or 0) < amount:
-        await message.answer(f"❌ Недостаточно средств! Ваш баланс: {sender['balance']:g} ColaBux.", reply_markup=back_inline_kb())
-        return
-
+    comment = m.group(2).strip()
     data = await state.get_data()
-    target_tg_id = data["target_tg_id"]
     target_id = data["target_id"]
-    target_user = get_user(target_tg_id)
-
-    conn = db_connect()
-    cur = conn.cursor()
-    cur.execute("UPDATE users SET balance = balance - ? WHERE telegram_id = ?", (amount, message.from_user.id))
-    cur.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (amount, target_tg_id))
-    conn.commit()
-    conn.close()
-
-    add_history(message.from_user.id, "Перевод (исходящий)", -amount, f"Кому: ID {target_id}")
-    add_history(target_tg_id, "Перевод (входящий)", amount, f"От: {sender['nickname']} (ID {sender['profile_id']})")
-
-    try:
-        new_target_balance = (target_user["balance"] or 0) + amount
-        await bot.send_message(
-            target_tg_id,
-            f"🔔 <b>Входящий перевод ColaBux</b>\n\n"
-            f"Вам перевели <b>{amount:g} ColaBux</b> от <b>{sender['nickname']}</b> (ID: {sender['profile_id']}).\n"
-            f"Ваш новый баланс: <b>{new_target_balance:g} ColaBux</b>",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        logging.warning(f"Не удалось отправить уведомление получателю: {e}")
-
-    await state.clear()
-    await message.answer(
-        f"✅ Перевод выполнен! Вы перевели {amount:g} ColaBux пользователю {target_user['nickname']} (ID {target_id}).",
-        reply_markup=main_menu_kb()
-    )
-    asyncio.create_task(github_upload_db())
+    await execute_transfer(message, message.from_user.id, message.from_user.username, target_id, amount, comment, state)
 
 # 6. СОЗДАТЕЛИ
 @dp.message(F.text == "6. 👑 Создатели")
@@ -1171,7 +1324,7 @@ async def process_ref_code(message: Message, state: FSMContext):
     await message.answer("✅ Реферал успешно засчитан! Пригласившему начислено 1.25 ColaBux.", reply_markup=main_menu_kb())
     asyncio.create_task(github_upload_db())
 
-# 8. ТАБЛИЦА ЛИДЕРОВ
+# 8. ТАБЛИЦА ЛИДЕРОВ (с подписями и топом по рекламе)
 @dp.message(F.text == "8. 🏆 Таблица лидеров")
 async def leaderboard_handler(message: Message):
     user_id = message.from_user.id
@@ -1195,21 +1348,26 @@ async def leaderboard_handler(message: Message):
         if dt >= cutoff:
             weekly_counts[ref_tg_id] = weekly_counts.get(ref_tg_id, 0) + 1
 
-    cur.execute("SELECT telegram_id, nickname, profile_id, balance FROM users")
+    cur.execute("SELECT telegram_id, nickname, profile_id, balance, ad_earned FROM users")
     users_rows = cur.fetchall()
     conn.close()
 
-    user_map = {row[0]: (row[1], row[2], row[3]) for row in users_rows}
+    user_map = {row[0]: (row[1], row[2], row[3], row[4]) for row in users_rows}
 
     weekly_list = []
     for tg_id, cnt in weekly_counts.items():
         if tg_id in user_map:
-            nick, pid, _ = user_map[tg_id]
+            nick, pid, _, _ = user_map[tg_id]
             weekly_list.append((nick, pid, cnt))
     weekly_list.sort(key=lambda x: (-x[2], x[0]))
     weekly_top = weekly_list[:5]
 
     bal_top = sorted([(row[1], row[2], row[3]) for row in users_rows], key=lambda x: -float(x[2] or 0))[:10]
+    ad_top = sorted(
+        [(row[1], row[2], row[4]) for row in users_rows if (row[4] or 0) > 0],
+        key=lambda x: -float(x[2] or 0)
+    )[:10]
+
     medals = ["🥇", "🥈", "🥉"]
 
     ref_lines = [f"{medals[i-1] if i <= 3 else f'{i}.'} {r[0]} (ID: {r[1]}) — {r[2]} реф." for i, r in enumerate(weekly_top, 1)]
@@ -1218,9 +1376,15 @@ async def leaderboard_handler(message: Message):
     bal_lines = [f"{medals[i-1] if i <= 3 else f'{i}.'} {r[0]} (ID: {r[1]}) — {r[2]:g} ColaBux" for i, r in enumerate(bal_top, 1)]
     bal_text = "\n".join(bal_lines) if bal_lines else "Пока нет данных."
 
+    ad_lines = [f"{medals[i-1] if i <= 3 else f'{i}.'} {r[0]} (ID: {r[1]}) — {r[2]:g} ColaBux" for i, r in enumerate(ad_top, 1)]
+    ad_text = "\n".join(ad_lines) if ad_lines else "Пока нет данных."
+
     text = (
         "🏆 <b>Таблица лидеров ColaBux</b>\n\n"
+        "📌 <i>Топ 1 по рефералам за неделю получает 25 ColaBux</i>\n"
         f"👥 <b>Топ-5 по рефералам за неделю:</b>\n{ref_text}\n\n"
+        "📌 <i>Топ 1 по просмотру рекламы получает 25 ColaBux</i>\n"
+        f"📺 <b>Топ-10 по получению ColaBux через рекламу:</b>\n{ad_text}\n\n"
         f"💰 <b>Топ-10 по балансу:</b>\n{bal_text}"
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb())
@@ -1266,7 +1430,10 @@ async def cb_mgram_watch_ad(callback: CallbackQuery):
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     conn = db_connect()
     cur = conn.cursor()
-    cur.execute("UPDATE users SET balance = balance + ?, last_ad_reward = ? WHERE telegram_id = ?", (reward, now_str, user_id))
+    cur.execute(
+        "UPDATE users SET balance = balance + ?, last_ad_reward = ?, ad_earned = ad_earned + ? WHERE telegram_id = ?",
+        (reward, now_str, reward, user_id)
+    )
     conn.commit()
     conn.close()
 
@@ -1345,10 +1512,14 @@ async def streak_handler(message: Message):
     if last_date == today_str:
         status_text = "✅ Вы уже забрали награду сегодня! Возвращайтесь завтра."
 
+    next_day = (day + 1) if (last_date == (datetime.now(MSK) - timedelta(days=1)).strftime("%Y-%m-%d") and day < 7) else 1
+    if last_date == today_str:
+        next_day = day
+
     text = (
         "🔥 <b>Ежедневный стрик</b>\n\n"
-        f"Ваш текущий день стрика: <b>{day if day > 0 else 0} / 7</b>\n"
-        f"Награда за сегодня: <b>{STREAK_REWARDS.get(day if last_date != today_str and day > 0 else (1 if last_date != today_str else day), 1.0):g} ColaBux</b>\n\n"
+        f"Ваш текущий день стрика: <b>{day} / 7</b>\n"
+        f"Награда: <b>{STREAK_REWARDS.get(next_day, 1.0):g} ColaBux</b>\n\n"
         f"{status_text}\n\n"
         "<i>Цикл: 1 д. — 1 | 2 д. — 1.25 | 3 д. — 1.5 | 4 д. — 2 | 5 д. — 2.25 | 6 д. — 2.5 | 7 д. — 3 ColaBux. После 7 дня начинается заново с 1.</i>"
     )
@@ -1374,10 +1545,7 @@ async def cb_streak_claim(callback: CallbackQuery):
         return
 
     if last_date == yesterday_str:
-        if cur_day >= 7:
-            new_day = 1
-        else:
-            new_day = cur_day + 1
+        new_day = 1 if cur_day >= 7 else cur_day + 1
     else:
         new_day = 1
 
@@ -1435,7 +1603,6 @@ async def cb_advent_open(callback: CallbackQuery):
         await callback.answer("❌ Вы уже открывали эту ячейку!", show_alert=True)
         return
 
-    # Применяем подарок
     conn = db_connect()
     cur = conn.cursor()
     cur.execute(f"UPDATE users SET {col_name} = 1 WHERE telegram_id = ?", (user_id,))
@@ -1478,17 +1645,215 @@ async def cb_advent_open(callback: CallbackQuery):
     await callback.answer("✅ Ячейка открыта!")
     asyncio.create_task(github_upload_db())
 
-# ================= АДМИН-КОМАНДЫ =================
+# 13. БАНК (вклад на 2 часа, x1.2 или x0.8)
+@dp.message(F.text == "13. 🏦 Банк")
+async def bank_handler(message: Message):
+    user = get_user(message.from_user.id)
+    if not user:
+        await message.answer("Сначала пройдите регистрацию через /start")
+        return
+
+    now = datetime.now(MSK)
+    bank_amount = user["bank_amount"] or 0
+    bank_until = user["bank_until"]
+
+    info = ""
+    if bank_amount > 0 and bank_until:
+        try:
+            until_dt = datetime.strptime(bank_until, "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK)
+            if now >= until_dt:
+                info = f"📈 Ваш вклад <b>{bank_amount:g} ColaBux</b> уже готов к получению! Нажмите «Забрать вклад»."
+            else:
+                rem = until_dt - now
+                mins = int(rem.total_seconds() // 60)
+                secs = int(rem.total_seconds() % 60)
+                info = f"🏦 Ваш вклад: <b>{bank_amount:g} ColaBux</b>\n⏳ До завершения: <b>{mins} мин. {secs} сек.</b>"
+        except Exception:
+            info = f"🏦 Ваш вклад: <b>{bank_amount:g} ColaBux</b>"
+    else:
+        info = "У вас пока нет активного вклада."
+
+    text = (
+        "🏦 <b>ColaBux Банк</b>\n\n"
+        "Вложите ColaBux на <b>2 часа</b>.\n"
+        "По истечении срока шанс 50/50:\n"
+        "• 📈 Доход <b>×1.2</b>\n"
+        "• 📉 Убыток <b>×0.8</b>\n\n"
+        f"{info}\n\n"
+        f"Ваш свободный баланс: <b>{user['balance']:g} ColaBux</b>"
+    )
+    await message.answer(text, parse_mode="HTML", reply_markup=bank_inline_kb())
+
+@dp.callback_query(F.data == "bank_deposit")
+async def cb_bank_deposit(callback: CallbackQuery, state: FSMContext):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Сначала зарегистрируйтесь!", show_alert=True)
+        return
+    if (user["bank_amount"] or 0) > 0:
+        await callback.answer("❌ У вас уже есть активный вклад! Дождитесь его завершения.", show_alert=True)
+        return
+    await state.set_state(BankStates.waiting_amount)
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.message.answer(
+        "Введите сумму ColaBux, которую хотите положить в банк на 2 часа:",
+        reply_markup=back_inline_kb()
+    )
+    await callback.answer()
+
+@dp.message(BankStates.waiting_amount)
+async def process_bank_amount(message: Message, state: FSMContext):
+    if message.text == "🔙 Назад":
+        await text_back_to_menu(message, state)
+        return
+
+    user = get_user(message.from_user.id)
+    if not user:
+        await state.clear()
+        return
+
+    try:
+        amount = float(message.text.strip().replace(",", "."))
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("Введите корректную сумму больше 0:", reply_markup=back_inline_kb())
+        return
+
+    if (user["balance"] or 0) < amount:
+        await message.answer(f"❌ Недостаточно средств! Ваш баланс: {user['balance']:g} ColaBux.", reply_markup=back_inline_kb())
+        return
+
+    until_dt = datetime.now(MSK) + timedelta(hours=2)
+    until_str = until_dt.strftime("%Y-%m-%d %H:%M:%S")
+    new_bal = (user["balance"] or 0) - amount
+
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET balance = ?, bank_amount = ?, bank_until = ? WHERE telegram_id = ?", (new_bal, amount, until_str, message.from_user.id))
+    conn.commit()
+    conn.close()
+
+    add_history(message.from_user.id, "Банк (вклад)", -amount, f"Вклад на 2 часа до {until_dt.strftime('%H:%M')}")
+    await state.clear()
+    await message.answer(
+        f"✅ Вклад оформлен: <b>{amount:g} ColaBux</b> на 2 часа.\n"
+        f"Завершение: <b>{until_dt.strftime('%d.%m.%Y %H:%M')} МСК</b>.\n"
+        f"Через 2 часа результат: ×1.2 или ×0.8 (50/50).",
+        parse_mode="HTML",
+        reply_markup=main_menu_kb()
+    )
+    asyncio.create_task(github_upload_db())
+
+@dp.callback_query(F.data == "bank_claim")
+async def cb_bank_claim(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    user = get_user(user_id)
+    if not user:
+        await callback.answer("Сначала зарегистрируйтесь!", show_alert=True)
+        return
+
+    bank_amount = user["bank_amount"] or 0
+    bank_until = user["bank_until"]
+    if bank_amount <= 0 or not bank_until:
+        await callback.answer("❌ У вас нет активного вклада.", show_alert=True)
+        return
+
+    now = datetime.now(MSK)
+    until_dt = datetime.strptime(bank_until, "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK)
+    if now < until_dt:
+        rem = until_dt - now
+        mins = int(rem.total_seconds() // 60)
+        await callback.answer(f"⏳ Вклад ещё не завершён! Осталось ~{mins} мин.", show_alert=True)
+        return
+
+    multiplier = random.choice([1.2, 0.8])
+    payout = round(bank_amount * multiplier, 2)
+    diff = payout - bank_amount
+
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE users SET balance = balance + ?, bank_amount = 0, bank_until = NULL WHERE telegram_id = ?",
+        (payout, user_id)
+    )
+    conn.commit()
+    conn.close()
+
+    add_history(user_id, "Банк (выплата)", payout, f"Вклад {bank_amount:g} × {multiplier} = {payout:g}")
+    result_word = "📈 Доход" if multiplier > 1 else "📉 Убыток"
+    await callback.message.answer(
+        f"🏦 <b>Вклад в банке завершён!</b>\n\n"
+        f"Вложено: <b>{bank_amount:g} ColaBux</b>\n"
+        f"Исход: <b>×{multiplier}</b> ({result_word})\n"
+        f"Начислено: <b>{payout:g} ColaBux</b> (разница: {diff:+g})",
+        parse_mode="HTML",
+        reply_markup=main_menu_kb()
+    )
+    await callback.answer("✅ Вклад закрыт!")
+    asyncio.create_task(github_upload_db())
+
+async def bank_auto_loop():
+    while True:
+        await asyncio.sleep(30)
+        now = datetime.now(MSK)
+        conn = db_connect()
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM users WHERE bank_amount > 0 AND bank_until IS NOT NULL")
+        rows = cur.fetchall()
+        for row in rows:
+            try:
+                until_dt = datetime.strptime(row["bank_until"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK)
+            except Exception:
+                continue
+            if now >= until_dt:
+                bank_amount = row["bank_amount"]
+                multiplier = random.choice([1.2, 0.8])
+                payout = round(bank_amount * multiplier, 2)
+                cur.execute(
+                    "UPDATE users SET balance = balance + ?, bank_amount = 0, bank_until = NULL WHERE telegram_id = ?",
+                    (payout, row["telegram_id"])
+                )
+                cur.execute(
+                    "INSERT INTO history (telegram_id, op_type, amount, details, timestamp) VALUES (?, ?, ?, ?, ?)",
+                    (row["telegram_id"], "Банк (выплата)", payout, f"Вклад {bank_amount:g} × {multiplier} = {payout:g}", now.strftime("%d.%m.%Y %H:%M"))
+                )
+                try:
+                    await bot.send_message(
+                        row["telegram_id"],
+                        f"🏦 <b>Ваш вклад в банке завершён!</b>\n\n"
+                        f"Вложено: <b>{bank_amount:g} ColaBux</b>\n"
+                        f"Исход: <b>×{multiplier}</b>\n"
+                        f"Начислено: <b>{payout:g} ColaBux</b>",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+        conn.commit()
+        conn.close()
+        if rows:
+            asyncio.create_task(github_upload_db())
+
+# ================= АДМИН-КОМАНДЫ (с комментарием) =================
 @dp.message(Command("addbalance"))
 async def admin_add_balance(message: Message):
     save_admin_id_if_needed(message.from_user.id, message.from_user.username)
     if message.from_user.username != ADMIN_USERNAME:
         return
+    parts = message.text.split(maxsplit=3)
+    if len(parts) < 3:
+        await message.answer("Использование: /addbalance <profile_id> <сумма> [комментарий]")
+        return
     try:
-        _, profile_id, amount = message.text.split()
-        profile_id, amount = int(profile_id), float(amount)
+        profile_id = int(parts[1])
+        amount = float(parts[2].replace(",", "."))
+        comment = parse_comment(parts[3]) if len(parts) > 3 else ""
     except Exception:
-        await message.answer("Использование: /addbalance <profile_id> <сумма>")
+        await message.answer("Использование: /addbalance <profile_id> <сумма> [комментарий]")
         return
 
     user = get_user_by_profile_id(profile_id)
@@ -1504,16 +1869,18 @@ async def admin_add_balance(message: Message):
     new_balance = cur.fetchone()[0]
     conn.close()
 
-    add_history(user["telegram_id"], "Пополнение", amount, "Начислено администратором @colayo")
+    hist_detail = "Начислено администратором @colayo" + (f" | Комментарий: {comment}" if comment else "")
+    add_history(user["telegram_id"], "Пополнение", amount, hist_detail)
+    comment_line = f"\n💬 Комментарий: <i>{comment}</i>" if comment else ""
     try:
         await bot.send_message(
             user["telegram_id"],
-            f"💰 <b>Начисление баланса</b>\n\nАдминистратор @colayo начислил вам <b>+{amount:g} ColaBux</b>.\nВаш баланс: <b>{new_balance:g} ColaBux</b>",
+            f"💰 <b>Начисление баланса</b>\n\nАдминистратор @colayo начислил вам <b>+{amount:g} ColaBux</b>.{comment_line}\nВаш баланс: <b>{new_balance:g} ColaBux</b>",
             parse_mode="HTML"
         )
     except Exception:
         pass
-    await message.answer(f"✅ Пользователю {user['nickname']} (ID {profile_id}) начислено {amount:g} ColaBux.")
+    await message.answer(f"✅ Пользователю {user['nickname']} (ID {profile_id}) начислено {amount:g} ColaBux." + (f"\nКомментарий: {comment}" if comment else ""))
     asyncio.create_task(github_upload_db())
 
 @dp.message(Command("subbalance", "deduct"))
@@ -1521,11 +1888,16 @@ async def admin_sub_balance(message: Message):
     save_admin_id_if_needed(message.from_user.id, message.from_user.username)
     if message.from_user.username != ADMIN_USERNAME:
         return
+    parts = message.text.split(maxsplit=3)
+    if len(parts) < 3:
+        await message.answer("Использование: /subbalance <profile_id> <сумма> [комментарий]")
+        return
     try:
-        parts = message.text.split()
-        profile_id, amount = int(parts[1]), float(parts[2])
+        profile_id = int(parts[1])
+        amount = float(parts[2].replace(",", "."))
+        comment = parse_comment(parts[3]) if len(parts) > 3 else ""
     except Exception:
-        await message.answer("Использование: /subbalance <profile_id> <сумма>")
+        await message.answer("Использование: /subbalance <profile_id> <сумма> [комментарий]")
         return
 
     user = get_user_by_profile_id(profile_id)
@@ -1541,16 +1913,18 @@ async def admin_sub_balance(message: Message):
     new_balance = cur.fetchone()[0]
     conn.close()
 
-    add_history(user["telegram_id"], "Списание", -amount, "Списано администратором @colayo")
+    hist_detail = "Списано администратором @colayo" + (f" | Комментарий: {comment}" if comment else "")
+    add_history(user["telegram_id"], "Списание", -amount, hist_detail)
+    comment_line = f"\n💬 Комментарий: <i>{comment}</i>" if comment else ""
     try:
         await bot.send_message(
             user["telegram_id"],
-            f"⚠️ <b>Списание баланса</b>\n\nАдминистратор @colayo списал у вас <b>-{amount:g} ColaBux</b>.\nВаш баланс: <b>{new_balance:g} ColaBux</b>",
+            f"⚠️ <b>Списание баланса</b>\n\nАдминистратор @colayo списал у вас <b>-{amount:g} ColaBux</b>.{comment_line}\nВаш баланс: <b>{new_balance:g} ColaBux</b>",
             parse_mode="HTML"
         )
     except Exception:
         pass
-    await message.answer(f"✅ У пользователя {user['nickname']} (ID {profile_id}) списано {amount:g} ColaBux. Новый баланс: {new_balance:g}.")
+    await message.answer(f"✅ У пользователя {user['nickname']} (ID {profile_id}) списано {amount:g} ColaBux. Новый баланс: {new_balance:g}." + (f"\nКомментарий: {comment}" if comment else ""))
     asyncio.create_task(github_upload_db())
 
 @dp.message(Command("addcode"))
@@ -1631,13 +2005,16 @@ async def admin_topups(message: Message):
         return
     conn = db_connect()
     cur = conn.cursor()
-    cur.execute("SELECT id, nickname, profile_id, amount, order_code, timestamp FROM topup_requests ORDER BY id DESC LIMIT 20")
+    cur.execute("SELECT id, nickname, profile_id, amount, order_code, method, timestamp FROM topup_requests ORDER BY id DESC LIMIT 20")
     rows = cur.fetchall()
     conn.close()
     if not rows:
         await message.answer("Заявок на пополнение нет.")
         return
-    text = "📋 <b>Заявки на пополнение:</b>\n\n" + "".join(f"#{r[0]} | {r[1]} (ID: {r[2]}) | {r[3]:g} | Код: {r[4]} | {r[5]}\n" for r in rows)
+    text = "📋 <b>Заявки на пополнение:</b>\n\n" + "".join(
+        f"#{r[0]} | {r[1]} (ID: {r[2]}) | {r[3]:g} ColaBux | {r[5]} | Код: {r[4]} | {r[6]}\n"
+        for r in rows
+    )
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("withdrawals"))
@@ -1652,7 +2029,10 @@ async def admin_withdrawals(message: Message):
     if not rows:
         await message.answer("Заявок на вывод нет.")
         return
-    text = "📋 <b>Заявки на вывод:</b>\n\n" + "".join(f"№{r[0]} | {r[1]} (ID: {r[2]}) | {r[4]} робуксов | {r[3]} | {r[5]}\n" for r in rows)
+    text = "📋 <b>Заявки на вывод:</b>\n\n" + "".join(
+        f"№{r[0]} | {r[1]} (ID: {r[2]}) | {r[4]} робуксов | {r[3]} | {r[5]}\n"
+        for r in rows
+    )
     await message.answer(text, parse_mode="HTML")
 
 async def auto_backup_loop():
@@ -1677,8 +2057,11 @@ async def main():
     init_db()
     asyncio.create_task(github_sync_loop())
     asyncio.create_task(auto_backup_loop())
+    asyncio.create_task(bank_auto_loop())
     print(f"Бот {BOT_USERNAME} запущен!")
     await dp.start_polling(bot)
 
+if __name__ == "__main__":
+    asyncio.run(main())
 if __name__ == "__main__":
     asyncio.run(main())
