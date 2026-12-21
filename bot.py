@@ -15,20 +15,37 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 
 # ================= КОНФИГУРАЦИЯ =================
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or "9294548499:AAEzZ5rYgb073vfsMFvnvEPzHU4Pa4oyc6E"
+MGRAM_API_KEY = os.getenv("MGRAM_API_KEY") or "4f09f4392750c1dacd27247cfb9b8ee0339906a3c284afcd22bf0e1fc8c50a41"
 BOT_USERNAME = "@colayo_robuxbot"
 CHANNEL_USERNAME = "@Salevyha_KarminHalo"
 ADMIN_USERNAME = "colayo"
 DB_NAME = "colabux.db"
 # ================================================
 
-if not BOT_TOKEN:
-    raise ValueError("Не задана переменная окружения TELEGRAM_BOT_TOKEN")
-
 logging.basicConfig(level=logging.INFO)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+# ================= MGRAM SDK (безопасная инициализация) =================
+mgram_gate = None
+try:
+    from mgram_sdk import AsyncMgram
+    from mgram_sdk.aiogram import MgramGate
+
+    _mgram = AsyncMgram(MGRAM_API_KEY)
+    mgram_gate = MgramGate(
+        _mgram,
+        text="Выполните задание спонсора, чтобы продолжить:",
+        check_text="✅ Проверить",
+        skip_ttl=900,
+        skip_commands=("/help", "/privacy", "/start", "/addbalance", "/subbalance", "/deduct", "/addcode", "/topups", "/withdrawals")
+    )
+    mgram_gate.setup(dp)
+    logging.info("MGRAM SDK успешно инициализирован.")
+except Exception as e:
+    logging.warning(f"MGRAM SDK не подключён (бот работает без блокировки): {e}")
 
 # ================= БАЗА ДАННЫХ =================
 def db_connect():
@@ -50,7 +67,8 @@ def init_db():
             referrer_id INTEGER DEFAULT NULL,
             used_ref_bonus REAL DEFAULT 0,
             admin_bonus_given INTEGER DEFAULT 0,
-            username TEXT
+            username TEXT,
+            last_ad_reward TEXT DEFAULT NULL
         )
     """)
 
@@ -61,7 +79,8 @@ def init_db():
         "referrer_id": "INTEGER DEFAULT NULL",
         "used_ref_bonus": "REAL DEFAULT 0",
         "admin_bonus_given": "INTEGER DEFAULT 0",
-        "username": "TEXT"
+        "username": "TEXT",
+        "last_ad_reward": "TEXT DEFAULT NULL"
     }
     for col, definition in needed_cols.items():
         if col not in existing_cols:
@@ -266,7 +285,7 @@ async def notify_admin(text: str):
         except Exception as e:
             logging.warning(f"Не удалось отправить уведомление админу {admin_id}: {e}")
     else:
-        logging.warning("ID администратора @colayo ещё не сохранён.")
+        logging.warning("ID администратора @colayo ещё не сохранён. Пусть @colayo напишет /start боту.")
 
 def apply_admin_bonus(user_id, username):
     if username and username.lower() == ADMIN_USERNAME.lower():
@@ -285,6 +304,9 @@ def apply_admin_bonus(user_id, username):
 # ================= СОСТОЯНИЯ (FSM) =================
 class RegStates(StatesGroup):
     waiting_nickname = State()
+
+class NickStates(StatesGroup):
+    waiting_new_nickname = State()
 
 class TopupStates(StatesGroup):
     waiting_amount = State()
@@ -320,13 +342,23 @@ def main_menu_kb():
     kb.button(text="6. 👑 Создатели")
     kb.button(text="7. 👥 Рефералы")
     kb.button(text="8. 🏆 Таблица лидеров")
+    kb.button(text="9. 💰 Заработок ColaBux")
+    kb.button(text="10. ✏️ Изменить ник")
     kb.button(text="🔙 Назад")
-    kb.adjust(2, 2, 2, 2, 1)
+    kb.adjust(2, 2, 2, 2, 2, 1)
     return kb.as_markup(resize_keyboard=True)
 
 def back_inline_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="🔙 Назад", callback_data="back_to_menu")
+    return kb.as_markup()
+
+def earning_inline_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📺 Смотреть рекламу (MGRAM)", callback_data="mgram_watch_ad")
+    kb.button(text="🎯 Задания спонсоров (MGRAM)", callback_data="mgram_tasks")
+    kb.button(text="🔙 Назад", callback_data="back_to_menu")
+    kb.adjust(1)
     return kb.as_markup()
 
 def topup_inline_kb():
@@ -532,7 +564,7 @@ async def profile_handler(message: Message):
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb())
 
-# 2. КУПИТЬ РОБУКСЫ
+# 2. КУПИТЬ РОБУКСЫ (ПОПОЛНЕНИЕ)
 @dp.message(F.text == "2. 💎 Купить робуксы")
 async def buy_robux_handler(message: Message):
     save_admin_id_if_needed(message.from_user.id, message.from_user.username)
@@ -784,6 +816,13 @@ async def process_code(message: Message, state: FSMContext):
         f"✅ Код успешно активирован! Вам начислено {reward} ColaBux.",
         reply_markup=main_menu_kb()
     )
+
+    # Показ рекламы MGRAM после активации кода (если подключена)
+    if mgram_gate is not None:
+        try:
+            await mgram_gate.show_ad(message)
+        except Exception as e:
+            logging.warning(f"Ошибка показа рекламы MGRAM после кода: {e}")
 
 # 5. ПЕРЕВОД РОБУКСОВ
 @dp.message(F.text == "5. 🔄 Перевод робуксов")
@@ -1074,6 +1113,121 @@ async def leaderboard_handler(message: Message):
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb())
 
+# 9. ЗАРАБОТОК COLABUX (MGRAM)
+@dp.message(F.text == "9. 💰 Заработок ColaBux")
+async def earning_handler(message: Message):
+    user = get_user(message.from_user.id)
+    if not user:
+        await message.answer("Сначала зарегистрируйтесь через /start")
+        return
+
+    text = (
+        "💰 <b>Заработок ColaBux</b>\n\n"
+        "Здесь вы можете получать ColaBux бесплатно за просмотр рекламы и выполнение заданий спонсоров MGRAM.\n\n"
+        "• 📺 Смотреть рекламу — нажмите кнопку ниже (начисляется бонус).\n"
+        "• 🎯 Задания спонсоров — подписка на каналы и запуск ботов за ColaBux.\n\n"
+        "Ваш текущий баланс: <b>" + f"{user['balance']:g}" + " ColaBux</b>"
+    )
+    await message.answer(text, parse_mode="HTML", reply_markup=earning_inline_kb())
+
+@dp.callback_query(F.data == "mgram_watch_ad")
+async def cb_mgram_watch_ad(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    user = get_user(user_id)
+    if not user:
+        await callback.answer("Сначала зарегистрируйтесь!", show_alert=True)
+        return
+
+    now = datetime.now()
+    last_reward_str = user["last_ad_reward"]
+    if last_reward_str:
+        try:
+            last_dt = datetime.strptime(last_reward_str, "%Y-%m-%d %H:%M:%S")
+            if now - last_dt < timedelta(minutes=10):
+                rem = 10 - int((now - last_dt).total_seconds() // 60)
+                await callback.answer(f"⏳ Подождите ещё {rem} мин. перед следующим просмотром.", show_alert=True)
+                return
+        except Exception:
+            pass
+
+    # Начисляем бонус за просмотр рекламы MGRAM
+    reward = 1.0
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE users SET balance = balance + ?, last_ad_reward = ? WHERE telegram_id = ?",
+        (reward, now_str, user_id)
+    )
+    conn.commit()
+    conn.close()
+
+    add_history(user_id, "Реклама MGRAM", reward, "Просмотр рекламы")
+    await callback.answer(f"✅ Вам начислено +{reward:g} ColaBux!")
+
+    # Если подключён MGRAM SDK — показываем рекламу
+    if mgram_gate is not None:
+        try:
+            await mgram_gate.show_ad(callback.message)
+        except Exception as e:
+            logging.warning(f"Ошибка показа рекламы MGRAM: {e}")
+            await callback.message.answer(f"✅ Начислено +{reward:g} ColaBux за просмотр рекламы!")
+    else:
+        await callback.message.answer(
+            f"✅ Начислено +{reward:g} ColaBux (реклама MGRAM). Следующий просмотр доступен через 10 минут."
+        )
+
+@dp.callback_query(F.data == "mgram_tasks")
+async def cb_mgram_tasks(callback: CallbackQuery):
+    if mgram_gate is not None:
+        try:
+            await callback.message.answer(
+                "🎯 Задания спонсоров MGRAM активны. Выполняйте задания и получайте награды ColaBux!"
+            )
+            await mgram_gate.show_ad(callback.message)
+            await callback.answer()
+            return
+        except Exception as e:
+            logging.warning(f"Ошибка запуска заданий MGRAM: {e}")
+
+    await callback.message.answer(
+        "🎯 Задания спонсоров MGRAM:\n"
+        "Подпишитесь на каналы и запустите ботов из заданий MGRAM, чтобы получить дополнительные ColaBux."
+    )
+    await callback.answer()
+
+# 10. ИЗМЕНИТЬ НИК
+@dp.message(F.text == "10. ✏️ Изменить ник")
+async def change_nick_handler(message: Message, state: FSMContext):
+    user = get_user(message.from_user.id)
+    if not user:
+        await message.answer("Сначала пройдите регистрацию через /start")
+        return
+
+    await message.answer("Введите новый ник (от 2 до 32 символов):", reply_markup=back_inline_kb())
+    await state.set_state(NickStates.waiting_new_nickname)
+
+@dp.message(NickStates.waiting_new_nickname)
+async def process_new_nickname(message: Message, state: FSMContext):
+    if message.text == "🔙 Назад":
+        await text_back_to_menu(message, state)
+        return
+
+    new_nick = message.text.strip()
+    if len(new_nick) < 2 or len(new_nick) > 32:
+        await message.answer("Ник должен быть от 2 до 32 символов. Введите другой:", reply_markup=back_inline_kb())
+        return
+
+    user_id = message.from_user.id
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET nickname = ? WHERE telegram_id = ?", (new_nick, user_id))
+    conn.commit()
+    conn.close()
+
+    await state.clear()
+    await message.answer(f"✅ Ваш ник успешно изменён на: <b>{new_nick}</b>", parse_mode="HTML", reply_markup=main_menu_kb())
+
 # ================= АДМИН-КОМАНДЫ =================
 @dp.message(Command("addbalance"))
 async def admin_add_balance(message: Message):
@@ -1100,6 +1254,57 @@ async def admin_add_balance(message: Message):
 
     add_history(user["telegram_id"], "Пополнение", amount, "Начислено администратором @colayo")
     await message.answer(f"✅ Пользователю {user['nickname']} (ID {profile_id}) начислено {amount:g} ColaBux.")
+
+@dp.message(Command("subbalance", "deduct"))
+async def admin_sub_balance(message: Message):
+    save_admin_id_if_needed(message.from_user.id, message.from_user.username)
+    if message.from_user.username != ADMIN_USERNAME:
+        return
+    try:
+        parts = message.text.split()
+        profile_id, amount = int(parts[1]), float(parts[2])
+    except Exception:
+        await message.answer("Использование: /subbalance <profile_id> <сумма>")
+        return
+
+    user = get_user_by_profile_id(profile_id)
+    if not user:
+        await message.answer("Пользователь с таким ID не найден.")
+        return
+
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET balance = MAX(0, balance - ?) WHERE profile_id = ?", (amount, profile_id))
+    conn.commit()
+    conn.close()
+
+    add_history(user["telegram_id"], "Списание", -amount, "Списано администратором @colayo")
+    await message.answer(f"✅ У пользователя {user['nickname']} (ID {profile_id}) списано {amount:g} ColaBux.")
+
+@dp.message(Command("addcode"))
+async def admin_add_code(message: Message):
+    save_admin_id_if_needed(message.from_user.id, message.from_user.username)
+    if message.from_user.username != ADMIN_USERNAME:
+        return
+    try:
+        parts = message.text.split()
+        code = parts[1].strip()
+        reward = int(parts[2])
+        max_act = int(parts[3])
+    except Exception:
+        await message.answer("Использование: /addcode <код> <награда> <кол-во_активаций>\nПример: /addcode COLABUX10 10 50")
+        return
+
+    conn = db_connect()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO codes (code, reward, max_activations, used_activations) VALUES (?, ?, ?, 0)",
+        (code, reward, max_act)
+    )
+    conn.commit()
+    conn.close()
+
+    await message.answer(f"✅ Промокод <code>{code}</code> создан/обновлён: награда {reward} ColaBux, активаций: {max_act}.", parse_mode="HTML")
 
 @dp.message(Command("topups"))
 async def admin_topups(message: Message):
