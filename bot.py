@@ -11,7 +11,7 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, FSInputFile
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 
 # ================= КОНФИГУРАЦИЯ =================
@@ -40,7 +40,7 @@ try:
         text="Выполните задание спонсора, чтобы продолжить:",
         check_text="✅ Проверить",
         skip_ttl=900,
-        skip_commands=("/help", "/privacy", "/start", "/addbalance", "/subbalance", "/deduct", "/addcode", "/topups", "/withdrawals")
+        skip_commands=("/help", "/privacy", "/start", "/addbalance", "/subbalance", "/deduct", "/addcode", "/topups", "/withdrawals", "/backup", "/restore")
     )
     mgram_gate.setup(dp)
     logging.info("MGRAM SDK успешно инициализирован.")
@@ -301,6 +301,20 @@ def apply_admin_bonus(user_id, username):
             conn.commit()
         conn.close()
 
+def create_db_backup_file():
+    tmp_name = "backup_colabux.db"
+    src = db_connect()
+    try:
+        src.execute("PRAGMA wal_checkpoint(FULL)")
+    except Exception:
+        pass
+    dst = sqlite3.connect(tmp_name)
+    with dst:
+        src.backup(dst)
+    dst.close()
+    src.close()
+    return tmp_name
+
 # ================= СОСТОЯНИЯ (FSM) =================
 class RegStates(StatesGroup):
     waiting_nickname = State()
@@ -323,6 +337,9 @@ class TransferStates(StatesGroup):
 
 class RefStates(StatesGroup):
     waiting_ref_code = State()
+
+class RestoreStates(StatesGroup):
+    waiting_file = State()
 
 # ================= КЛАВИАТУРЫ =================
 def sub_check_kb():
@@ -817,7 +834,6 @@ async def process_code(message: Message, state: FSMContext):
         reply_markup=main_menu_kb()
     )
 
-    # Показ рекламы MGRAM после активации кода (если подключена)
     if mgram_gate is not None:
         try:
             await mgram_gate.show_ad(message)
@@ -1124,7 +1140,7 @@ async def earning_handler(message: Message):
     text = (
         "💰 <b>Заработок ColaBux</b>\n\n"
         "Здесь вы можете получать ColaBux бесплатно за просмотр рекламы и выполнение заданий спонсоров MGRAM.\n\n"
-        "• 📺 Смотреть рекламу — нажмите кнопку ниже (начисляется бонус).\n"
+        "• 📺 Смотреть рекламу — нажмите кнопку ниже (начисляется бонус раз в 2 часа).\n"
         "• 🎯 Задания спонсоров — подписка на каналы и запуск ботов за ColaBux.\n\n"
         "Ваш текущий баланс: <b>" + f"{user['balance']:g}" + " ColaBux</b>"
     )
@@ -1143,14 +1159,21 @@ async def cb_mgram_watch_ad(callback: CallbackQuery):
     if last_reward_str:
         try:
             last_dt = datetime.strptime(last_reward_str, "%Y-%m-%d %H:%M:%S")
-            if now - last_dt < timedelta(minutes=10):
-                rem = 10 - int((now - last_dt).total_seconds() // 60)
-                await callback.answer(f"⏳ Подождите ещё {rem} мин. перед следующим просмотром.", show_alert=True)
+            if now - last_dt < timedelta(hours=2):
+                rem_min = 120 - int((now - last_dt).total_seconds() // 60)
+                if rem_min < 0:
+                    rem_min = 0
+                h = rem_min // 60
+                m = rem_min % 60
+                if h > 0:
+                    wait_str = f"{h} ч. {m} мин."
+                else:
+                    wait_str = f"{m} мин."
+                await callback.answer(f"⏳ Подождите ещё {wait_str} перед следующим просмотром.", show_alert=True)
                 return
         except Exception:
             pass
 
-    # Начисляем бонус за просмотр рекламы MGRAM
     reward = 1.0
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     conn = db_connect()
@@ -1165,16 +1188,15 @@ async def cb_mgram_watch_ad(callback: CallbackQuery):
     add_history(user_id, "Реклама MGRAM", reward, "Просмотр рекламы")
     await callback.answer(f"✅ Вам начислено +{reward:g} ColaBux!")
 
-    # Если подключён MGRAM SDK — показываем рекламу
     if mgram_gate is not None:
         try:
             await mgram_gate.show_ad(callback.message)
         except Exception as e:
             logging.warning(f"Ошибка показа рекламы MGRAM: {e}")
-            await callback.message.answer(f"✅ Начислено +{reward:g} ColaBux за просмотр рекламы!")
+            await callback.message.answer(f"✅ Начислено +{reward:g} ColaBux за просмотр рекламы! Следующий просмотр через 2 часа.")
     else:
         await callback.message.answer(
-            f"✅ Начислено +{reward:g} ColaBux (реклама MGRAM). Следующий просмотр доступен через 10 минут."
+            f"✅ Начислено +{reward:g} ColaBux (реклама MGRAM). Следующий просмотр доступен через 2 часа."
         )
 
 @dp.callback_query(F.data == "mgram_tasks")
@@ -1250,9 +1272,23 @@ async def admin_add_balance(message: Message):
     cur = conn.cursor()
     cur.execute("UPDATE users SET balance = balance + ? WHERE profile_id = ?", (amount, profile_id))
     conn.commit()
+    cur.execute("SELECT balance FROM users WHERE profile_id = ?", (profile_id,))
+    new_balance = cur.fetchone()[0]
     conn.close()
 
     add_history(user["telegram_id"], "Пополнение", amount, "Начислено администратором @colayo")
+
+    try:
+        await bot.send_message(
+            user["telegram_id"],
+            f"💰 <b>Начисление баланса</b>\n\n"
+            f"Администратор @colayo начислил вам <b>+{amount:g} ColaBux</b>.\n"
+            f"Ваш текущий баланс: <b>{new_balance:g} ColaBux</b>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось уведомить пользователя {user['telegram_id']} о начислении: {e}")
+
     await message.answer(f"✅ Пользователю {user['nickname']} (ID {profile_id}) начислено {amount:g} ColaBux.")
 
 @dp.message(Command("subbalance", "deduct"))
@@ -1276,10 +1312,24 @@ async def admin_sub_balance(message: Message):
     cur = conn.cursor()
     cur.execute("UPDATE users SET balance = MAX(0, balance - ?) WHERE profile_id = ?", (amount, profile_id))
     conn.commit()
+    cur.execute("SELECT balance FROM users WHERE profile_id = ?", (profile_id,))
+    new_balance = cur.fetchone()[0]
     conn.close()
 
     add_history(user["telegram_id"], "Списание", -amount, "Списано администратором @colayo")
-    await message.answer(f"✅ У пользователя {user['nickname']} (ID {profile_id}) списано {amount:g} ColaBux.")
+
+    try:
+        await bot.send_message(
+            user["telegram_id"],
+            f"⚠️ <b>Списание баланса</b>\n\n"
+            f"Администратор @colayo списал у вас <b>-{amount:g} ColaBux</b>.\n"
+            f"Ваш текущий баланс: <b>{new_balance:g} ColaBux</b>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось уведомить пользователя {user['telegram_id']} о списании: {e}")
+
+    await message.answer(f"✅ У пользователя {user['nickname']} (ID {profile_id}) списано {amount:g} ColaBux. Новый баланс: {new_balance:g}.")
 
 @dp.message(Command("addcode"))
 async def admin_add_code(message: Message):
@@ -1305,6 +1355,61 @@ async def admin_add_code(message: Message):
     conn.close()
 
     await message.answer(f"✅ Промокод <code>{code}</code> создан/обновлён: награда {reward} ColaBux, активаций: {max_act}.", parse_mode="HTML")
+
+@dp.message(Command("backup"))
+async def admin_backup(message: Message):
+    save_admin_id_if_needed(message.from_user.id, message.from_user.username)
+    if message.from_user.username != ADMIN_USERNAME:
+        return
+    try:
+        tmp = create_db_backup_file()
+        await message.answer_document(
+            FSInputFile(tmp),
+            caption=f"📦 Резервная копия базы ColaBux от {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+        )
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    except Exception as e:
+        await message.answer(f"❌ Ошибка создания бэкапа: {e}")
+
+@dp.message(Command("restore"))
+async def admin_restore(message: Message, state: FSMContext):
+    save_admin_id_if_needed(message.from_user.id, message.from_user.username)
+    if message.from_user.username != ADMIN_USERNAME:
+        return
+    await state.set_state(RestoreStates.waiting_file)
+    await message.answer("Отправьте файл резервной копии (обычно называется backup_colabux.db или colabux.db):")
+
+@dp.message(RestoreStates.waiting_file, F.document)
+async def process_restore_file(message: Message, state: FSMContext):
+    if message.from_user.username != ADMIN_USERNAME:
+        return
+    try:
+        destination = DB_NAME
+        await bot.download(message.document, destination=destination)
+        # Удаляем старые WAL/SHM файлы, чтобы SQLite корректно подхватил восстановленную базу
+        for ext in ("-wal", "-shm"):
+            p = DB_NAME + ext
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        init_db()
+        await state.clear()
+        await message.answer("✅ База данных успешно восстановлена из файла! Все балансы и профили возвращены.")
+    except Exception as e:
+        await state.clear()
+        await message.answer(f"❌ Ошибка восстановления БД: {e}")
+
+@dp.message(RestoreStates.waiting_file)
+async def process_restore_invalid(message: Message, state: FSMContext):
+    if message.text == "🔙 Назад":
+        await text_back_to_menu(message, state)
+        return
+    await message.answer("Пожалуйста, отправьте именно файл .db (документом), а не текст.")
 
 @dp.message(Command("topups"))
 async def admin_topups(message: Message):
@@ -1342,9 +1447,31 @@ async def admin_withdrawals(message: Message):
         text += f"№{r[0]} | {r[1]} (ID: {r[2]}) | {r[4]} робуксов | {r[3]} | {r[5]}\n"
     await message.answer(text, parse_mode="HTML")
 
+# Автобэкап раз в час админу в личку
+async def auto_backup_loop():
+    while True:
+        await asyncio.sleep(3600)
+        admin_id = get_admin_tg_id()
+        if not admin_id:
+            continue
+        try:
+            tmp = create_db_backup_file()
+            await bot.send_document(
+                admin_id,
+                FSInputFile(tmp),
+                caption=f"📦 Автобэкап базы ColaBux от {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+            )
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        except Exception as e:
+            logging.warning(f"Ошибка автобэкапа: {e}")
+
 # ================= ЗАПУСК =================
 async def main():
     init_db()
+    asyncio.create_task(auto_backup_loop())
     print(f"Бот {BOT_USERNAME} запущен!")
     await dp.start_polling(bot)
 
